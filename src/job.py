@@ -13,6 +13,7 @@ class Job:
     recruiter_link: str = ""
     resume_path: str = ""
     cover_letter_path: str = ""
+    job_id: str = ""
 
     def formatted_job_information(self):
         """

@@ -17,6 +17,11 @@ from src.resume_schemas.job_application_profile import JobApplicationProfile
 from src.resume_schemas.resume import Resume
 from src.logging import logger
 from src.utils.chrome_utils import init_browser
+from src.linkedin.search_url import (
+    SORT_CODES,
+    URL_FORMATS,
+    search_urls_from_preferences,
+)
 from src.utils.constants import (
     PLAIN_TEXT_RESUME_YAML,
     SECRETS_YAML,
@@ -66,6 +71,14 @@ class ConfigValidator:
         "volunteer",
     ]
     DATE_FILTERS = ["all_time", "month", "week", "24_hours"]
+    OPTIONAL_DATE_FILTERS = ["past_hour"]
+    OPTIONAL_WORKPLACE_KEYS = ["hybrid", "onsite"]
+    LINKEDIN_SEARCH_BOOL_KEYS = [
+        "natural_language_keywords",
+        "easy_apply_only",
+        "under_10_applicants",
+        "in_your_network",
+    ]
     APPROVED_DISTANCES = {0, 5, 10, 25, 50, 100}
 
     @staticmethod
@@ -108,7 +121,59 @@ class ConfigValidator:
         cls._validate_list_of_strings(parameters, ["positions", "locations"], config_yaml_path)
         cls._validate_distance(parameters["distance"], config_yaml_path)
         cls._validate_blacklists(parameters, config_yaml_path)
+        cls._validate_workplace(parameters, config_yaml_path)
+        cls._validate_linkedin_search(parameters, config_yaml_path)
         return parameters
+
+    @classmethod
+    def _validate_workplace(cls, parameters: dict, config_path: Path):
+        """``hybrid`` and ``onsite`` are optional booleans next to ``remote``."""
+        for key in cls.OPTIONAL_WORKPLACE_KEYS:
+            if key in parameters and not isinstance(parameters[key], bool):
+                raise ConfigError(f"'{key}' must be a boolean in {config_path}")
+
+    @classmethod
+    def _validate_linkedin_search(cls, parameters: dict, config_path: Path):
+        """Validate the optional ``linkedin_search`` block."""
+        settings = parameters.get("linkedin_search")
+        if settings is None:
+            parameters["linkedin_search"] = {}
+            return
+        if not isinstance(settings, dict):
+            raise ConfigError(f"'linkedin_search' must be a mapping in {config_path}")
+        url_format = settings.get("url_format")
+        if url_format is not None and url_format not in URL_FORMATS:
+            raise ConfigError(
+                f"linkedin_search.url_format must be one of {URL_FORMATS} in {config_path}"
+            )
+        for key in cls.LINKEDIN_SEARCH_BOOL_KEYS:
+            if key in settings and not isinstance(settings[key], bool):
+                raise ConfigError(f"linkedin_search.{key} must be a boolean in {config_path}")
+        sort_by = settings.get("sort_by")
+        if sort_by is not None and sort_by not in SORT_CODES:
+            raise ConfigError(
+                f"linkedin_search.sort_by must be one of {list(SORT_CODES)} in {config_path}"
+            )
+        hours = settings.get("posted_within_hours")
+        if hours is not None and (isinstance(hours, bool) or not isinstance(hours, (int, float)) or hours <= 0):
+            raise ConfigError(f"linkedin_search.posted_within_hours must be a positive number in {config_path}")
+        companies = settings.get("companies") or []
+        if not isinstance(companies, list) or not all(str(c).strip().isdigit() for c in companies):
+            raise ConfigError(
+                f"linkedin_search.companies must be a list of numeric LinkedIn company IDs in {config_path}"
+            )
+        geo_ids = settings.get("geo_ids") or {}
+        if not isinstance(geo_ids, dict) or not all(str(v).strip().isdigit() for v in geo_ids.values()):
+            raise ConfigError(
+                f"linkedin_search.geo_ids must map location names to numeric geoIds in {config_path}"
+            )
+        for key in ("max_pages", "max_jobs"):
+            value = settings.get(key)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+                raise ConfigError(f"linkedin_search.{key} must be a positive integer in {config_path}")
+        profile_dir = settings.get("chrome_profile_dir")
+        if profile_dir is not None and not isinstance(profile_dir, str):
+            raise ConfigError(f"linkedin_search.chrome_profile_dir must be a string in {config_path}")
 
     @classmethod
     def _validate_experience_levels(cls, experience_levels: dict, config_path: Path):
@@ -133,6 +198,11 @@ class ConfigValidator:
         """Ensure date filters are booleans."""
         for date_filter in cls.DATE_FILTERS:
             if not isinstance(date_filters.get(date_filter), bool):
+                raise ConfigError(
+                    f"Date filter '{date_filter}' must be a boolean in {config_path}"
+                )
+        for date_filter in cls.OPTIONAL_DATE_FILTERS:
+            if date_filter in date_filters and not isinstance(date_filters[date_filter], bool):
                 raise ConfigError(
                     f"Date filter '{date_filter}' must be a boolean in {config_path}"
                 )
@@ -467,7 +537,37 @@ def create_resume_pdf(parameters: dict, llm_api_key: str):
         logger.exception(f"An error occurred while creating the CV: {e}")
         raise
 
-        
+
+def show_linkedin_search_urls(parameters: dict):
+    """Print the LinkedIn job search URLs built from work_preferences.yaml."""
+    urls = search_urls_from_preferences(parameters)
+    print("\nLinkedIn job search URLs:")
+    for url in urls:
+        print(f"  {url}")
+    print()
+    return urls
+
+
+def crawl_linkedin_jobs(parameters: dict):
+    """Open LinkedIn, run every configured search and save the jobs found."""
+    from config import JOB_APPLICATIONS_DIR
+    from src.linkedin.job_crawler import LinkedInJobCrawler, save_jobs
+
+    settings = parameters.get("linkedin_search") or {}
+    driver = init_browser(profile_dir=settings.get("chrome_profile_dir") or None)
+    try:
+        crawler = LinkedInJobCrawler(driver, parameters)
+        crawler.ensure_logged_in()
+        jobs = crawler.crawl()
+        output_dir = Path(parameters.get("outputFileDirectory") or "data_folder/output") / JOB_APPLICATIONS_DIR
+        path = save_jobs(jobs, output_dir)
+        logger.info(f"Saved {len(jobs)} jobs to {path}")
+        print(f"Saved {len(jobs)} jobs to {path}")
+        return jobs
+    finally:
+        driver.quit()
+
+
 def handle_inquiries(selected_actions: List[str], parameters: dict, llm_api_key: str):
     """
     Decide which function to call based on the selected user actions.
@@ -490,6 +590,13 @@ def handle_inquiries(selected_actions: List[str], parameters: dict, llm_api_key:
                 logger.info("Designing a personalized cover letter to enhance your job application...")
                 create_cover_letter(parameters, llm_api_key)
 
+            if "Show LinkedIn Job Search URLs" == selected_actions:
+                show_linkedin_search_urls(parameters)
+
+            if "Crawl LinkedIn Jobs" == selected_actions:
+                logger.info("Crawling LinkedIn job search results...")
+                crawl_linkedin_jobs(parameters)
+
         else:
             logger.warning("No actions selected. Nothing to execute.")
     except Exception as e:
@@ -511,6 +618,8 @@ def prompt_user_action() -> str:
                     "Generate Resume",
                     "Generate Resume Tailored for Job Description",
                     "Generate Tailored Cover Letter for Job Description",
+                    "Show LinkedIn Job Search URLs",
+                    "Crawl LinkedIn Jobs",
                 ],
             ),
         ]

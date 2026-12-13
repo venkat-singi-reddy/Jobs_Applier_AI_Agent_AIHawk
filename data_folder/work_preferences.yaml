@@ -24,6 +24,7 @@ date:
   month: false
   week: false
   24_hours: true
+  past_hour: false      # optional, newest jobs only
 
 positions:
   - Software engineer
@@ -45,3 +46,18 @@ title_blacklist:
 
 location_blacklist:
   - Brazil
+
+# LinkedIn job search (new /jobs/search-results/ URLs). Every key is optional.
+linkedin_search:
+  url_format: search_results     # search_results (current AI search) | classic (retired /jobs/search/)
+  natural_language_keywords: true  # also write location, remote/hybrid and date into the keywords for AI search
+  easy_apply_only: true          # f_AL
+  under_10_applicants: false     # f_EA
+  in_your_network: false         # f_JIYN
+  sort_by: recent                # recent | relevant (classic page only for now)
+  posted_within_hours:           # e.g. 6 for jobs from the last 6 hours; overrides `date`
+  companies: []                  # numeric LinkedIn company IDs (f_C), e.g. ["1441"]
+  geo_ids: {}                    # optional location -> geoId, e.g. {Germany: "101282230"}
+  max_pages: 5                   # result pages per search (25 jobs each)
+  max_jobs: 100                  # stop after this many jobs in total
+  chrome_profile_dir: ""         # e.g. "data_folder/chrome_profile" to stay signed in between runs

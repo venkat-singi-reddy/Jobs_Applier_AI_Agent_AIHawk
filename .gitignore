@@ -1,6 +1,8 @@
 # application files and logs
 /generated_cv
 /log/*
+/data_folder/chrome_profile/
+/data_folder/output/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

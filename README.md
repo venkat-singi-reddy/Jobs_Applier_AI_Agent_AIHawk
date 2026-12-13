@@ -25,3 +25,8 @@ AIHawk has been featured by major media outlets for revolutionizing how job seek
 [**Vanity Fair**](https://www.vanityfair.it/article/intelligenza-artificiale-candidature-di-lavoro)
 [**404 Media**](https://www.404media.co/i-applied-to-2-843-roles-the-rise-of-ai-powered-job-application-bots/)
 
+---
+
+## LinkedIn job search
+
+The bot builds searches for LinkedIn's current job search page (`/jobs/search-results/`), which replaced the retired `/jobs/search/` page, and can crawl the results. See [docs/linkedin_job_search.md](docs/linkedin_job_search.md) for the supported filters and the `linkedin_search` settings in `work_preferences.yaml`.

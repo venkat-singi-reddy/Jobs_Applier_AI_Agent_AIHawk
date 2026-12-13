@@ -7,7 +7,7 @@ from webdriver_manager.chrome import ChromeDriverManager  # Import webdriver_man
 import urllib
 from src.logging import logger
 
-def chrome_browser_options():
+def chrome_browser_options(profile_dir: str = None):
     logger.debug("Setting Chrome browser options")
     options = Options()
     options.add_argument("--start-maximized")
@@ -28,16 +28,21 @@ def chrome_browser_options():
     options.add_argument("--disable-plugins")
     options.add_argument("--disable-animations")
     options.add_argument("--disable-cache")
-    options.add_argument("--incognito")
+    if profile_dir:
+        # Reuse a persistent Chrome profile so a LinkedIn sign-in survives between runs.
+        os.makedirs(profile_dir, exist_ok=True)
+        options.add_argument(f"--user-data-dir={os.path.abspath(profile_dir)}")
+    else:
+        options.add_argument("--incognito")
     options.add_argument("--allow-file-access-from-files")  # Consente l'accesso ai file locali
     options.add_argument("--disable-web-security")         # Disabilita la sicurezza web
-    logger.debug("Using Chrome in incognito mode")
+    logger.debug("Using Chrome profile at %s" % profile_dir if profile_dir else "Using Chrome in incognito mode")
     
     return options
 
-def init_browser() -> webdriver.Chrome:
+def init_browser(profile_dir: str = None) -> webdriver.Chrome:
     try:
-        options = chrome_browser_options()
+        options = chrome_browser_options(profile_dir)
         # Use webdriver_manager to handle ChromeDriver
         driver = webdriver.Chrome(service=ChromeService(ChromeDriverManager().install()), options=options)
         logger.debug("Chrome browser initialized successfully.")
