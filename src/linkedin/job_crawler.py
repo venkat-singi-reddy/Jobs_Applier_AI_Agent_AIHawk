@@ -1,0 +1,297 @@
+"""
+Crawl LinkedIn job search results with the new ``/jobs/search-results/`` URLs.
+
+The AI-powered search page no longer renders the classic job cards
+(``li[data-occludable-job-id]``, ``[data-job-id]`` ...), so the crawler does not
+depend on CSS class names. It collects job IDs from anything on the page that
+carries one (the ``job-card-component-ref-<id>`` keys on the new result
+cards, ``currentJobId=`` links, ``/jobs/view/<id>`` links, job posting URNs and
+the old data attributes, in case an account is still on the classic page), then opens each job at ``/jobs/view/<id>/`` and reads its text.
+
+The parsing helpers are plain functions so they can be tested without a
+browser, and the resulting :class:`~src.job.Job` objects are what the resume
+builder and a future auto-apply/auto-answer step consume.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Callable, Iterable, List, Optional, Sequence
+
+from src.job import Job
+from src.linkedin.search_url import (
+    JobSearchQuery,
+    LINKEDIN_BASE_URL,
+    build_search_url,
+    job_view_url,
+    queries_from_preferences,
+    search_settings,
+)
+
+try:  # keep the pure helpers importable without the logging stack
+    from src.logging import logger
+except Exception:  # pragma: no cover
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+_JOB_ID_PATTERNS = (
+    # AI search result cards (Dec 2026): <div role="button" componentkey="job-card-component-ref-<id>">
+    re.compile(r"job-card-component-ref-(\d{6,})"),
+    re.compile(r"currentJobId=(\d{6,})"),
+    re.compile(r"/jobs/view/(?:[^/\"'?\s]*-)?(\d{6,})"),
+    re.compile(r"urn:li:(?:fsd_|fs_)?jobPosting:(\d{6,})"),
+    re.compile(r"jobPosting(?:%3A|:)(\d{6,})"),
+    re.compile(r"data-(?:occludable-)?job-id=[\"'](\d{6,})"),
+)
+
+_ABOUT_HEADINGS = ("About the job", "About this job", "Job description")
+_DESCRIPTION_END_MARKERS = (
+    "Set alert for similar jobs",
+    "About the company",
+    "Seniority level",
+)
+
+LOGIN_URL = LINKEDIN_BASE_URL + "/login"
+_LOGGED_OUT_MARKERS = ("/login", "/checkpoint", "/authwall", "/uas/", "/signup")
+
+
+# --- pure helpers ----------------------------------------------------------
+
+def extract_job_ids(html: str) -> List[str]:
+    """Return unique job IDs found in ``html``, in page order."""
+    found = []
+    for pattern in _JOB_ID_PATTERNS:
+        for match in pattern.finditer(html or ""):
+            found.append((match.start(), match.group(1)))
+    seen, ordered = set(), []
+    for _, job_id in sorted(found):
+        if job_id not in seen:
+            seen.add(job_id)
+            ordered.append(job_id)
+    return ordered
+
+
+def parse_document_title(title: str) -> tuple:
+    """LinkedIn job pages are titled ``"<Role> | <Company> | LinkedIn"``."""
+    parts = [p.strip() for p in (title or "").split("|")]
+    parts = [p for p in parts if p and p.lower() != "linkedin"]
+    # Strip a leading notification counter such as "(3) ".
+    if parts:
+        parts[0] = re.sub(r"^\(\d+\)\s*", "", parts[0])
+    role = parts[0] if parts else ""
+    company = parts[1] if len(parts) > 1 else ""
+    return role, company
+
+
+def extract_description(page_text: str) -> str:
+    """Cut the job description out of the job page's visible text."""
+    text = page_text or ""
+    start = -1
+    for heading in _ABOUT_HEADINGS:
+        start = text.find(heading)
+        if start != -1:
+            start += len(heading)
+            break
+    if start == -1:
+        return ""
+    body = text[start:]
+    end = len(body)
+    for marker in _DESCRIPTION_END_MARKERS:
+        idx = body.find(marker)
+        if idx != -1:
+            end = min(end, idx)
+    return body[:end].strip()
+
+
+def extract_location(page_text: str) -> str:
+    """Read the location from the top card line ``"<location> · 5 hours ago · 6 applicants"``."""
+    text = page_text or ""
+    for heading in _ABOUT_HEADINGS:
+        idx = text.find(heading)
+        if idx != -1:
+            text = text[:idx]
+            break
+    for line in text.splitlines():
+        parts = [p.strip() for p in line.split("·")]
+        if len(parts) >= 2 and re.search(r"\b(ago|Reposted|Posted)\b", line, re.IGNORECASE):
+            return parts[0]
+    return ""
+
+
+def detect_apply_method(page_text: str) -> str:
+    """Look only at the job's top card (before the description) so that
+    "Easy Apply" labels on similar-job suggestions are ignored."""
+    text = page_text or ""
+    for heading in _ABOUT_HEADINGS:
+        idx = text.find(heading)
+        if idx != -1:
+            text = text[:idx]
+            break
+    if "Easy Apply" in text:
+        return "Easy Apply"
+    if re.search(r"\bApply\b", text):
+        return "External"
+    return ""
+
+
+def is_blacklisted(job: Job, preferences: dict) -> Optional[str]:
+    """Return the reason a job is filtered out by the blacklists, or None."""
+    def matches(value: str, words: Iterable[str]) -> Optional[str]:
+        value_l = (value or "").lower()
+        for word in words or []:
+            word_l = str(word).strip().lower()
+            if word_l and re.search(r"(?<!\w)" + re.escape(word_l) + r"(?!\w)", value_l):
+                return word
+        return None
+
+    for field_name, key in (("company", "company_blacklist"),
+                            ("role", "title_blacklist"),
+                            ("location", "location_blacklist")):
+        hit = matches(getattr(job, field_name), preferences.get(key) or [])
+        if hit:
+            return f"{key}: {hit}"
+    return None
+
+
+# --- crawler ---------------------------------------------------------------
+
+class LinkedInJobCrawler:
+    """Collect jobs for every search in ``work_preferences.yaml``."""
+
+    def __init__(self, driver, preferences: dict,
+                 sleep: Callable[[float], None] = time.sleep,
+                 page_load_delay: Sequence[float] = (2.5, 5.0)):
+        self.driver = driver
+        self.preferences = preferences
+        self.settings = search_settings(preferences)
+        self._sleep = sleep
+        self._delay = page_load_delay
+
+    # -- session ----------------------------------------------------------
+    def is_logged_in(self) -> bool:
+        url = (self.driver.current_url or "").lower()
+        return "linkedin.com" in url and not any(m in url for m in _LOGGED_OUT_MARKERS)
+
+    def ensure_logged_in(self, timeout_seconds: int = 300) -> None:
+        """Open LinkedIn and wait for the user to sign in in the browser window."""
+        self.driver.get(LINKEDIN_BASE_URL + "/feed/")
+        self._pause()
+        if self.is_logged_in():
+            return
+        logger.info("Please sign in to LinkedIn in the opened browser window...")
+        deadline = time.time() + timeout_seconds
+        while time.time() < deadline:
+            self._sleep(3)
+            if self.is_logged_in():
+                logger.info("LinkedIn sign-in detected.")
+                return
+        raise RuntimeError("Timed out waiting for LinkedIn sign-in.")
+
+    # -- crawling ---------------------------------------------------------
+    def search_urls(self) -> List[str]:
+        return [self._url(q) for q in queries_from_preferences(self.preferences)]
+
+    def _url(self, query: JobSearchQuery) -> str:
+        return build_search_url(
+            query,
+            url_format=self.settings["url_format"],
+            natural_language_keywords=bool(self.settings["natural_language_keywords"]),
+        )
+
+    def collect_job_ids(self, query: JobSearchQuery) -> List[str]:
+        max_pages = int(self.settings["max_pages"])
+        max_jobs = int(self.settings["max_jobs"])
+        ids: List[str] = []
+        for page in range(max_pages):
+            url = self._url(query.page(page))
+            logger.info(f"Searching: {url}")
+            self.driver.get(url)
+            self._pause()
+            self._scroll_results()
+            new = [i for i in extract_job_ids(self.driver.page_source) if i not in ids]
+            logger.info(f"Page {page + 1}: {len(new)} new jobs")
+            if not new:
+                break
+            ids.extend(new)
+            if len(ids) >= max_jobs:
+                break
+        return ids[:max_jobs]
+
+    def fetch_job(self, job_id: str) -> Job:
+        url = job_view_url(job_id)
+        self.driver.get(url)
+        self._pause()
+        text = self._page_text()
+        role, company = parse_document_title(self.driver.title)
+        return Job(
+            role=role,
+            company=company,
+            location=extract_location(text),
+            link=url,
+            apply_method=detect_apply_method(text),
+            description=extract_description(text),
+            job_id=job_id,
+        )
+
+    def crawl(self) -> List[Job]:
+        jobs: List[Job] = []
+        seen = set()
+        max_jobs = int(self.settings["max_jobs"])
+        for query in queries_from_preferences(self.preferences):
+            for job_id in self.collect_job_ids(query):
+                if job_id in seen or len(jobs) >= max_jobs:
+                    continue
+                seen.add(job_id)
+                try:
+                    job = self.fetch_job(job_id)
+                except Exception as exc:  # keep crawling on a single bad page
+                    logger.warning(f"Could not read job {job_id}: {exc}")
+                    continue
+                reason = is_blacklisted(job, self.preferences)
+                if reason:
+                    logger.info(f"Skipping {job.role} at {job.company} ({reason})")
+                    continue
+                if self.settings["easy_apply_only"] and job.apply_method not in ("Easy Apply", ""):
+                    logger.info(f"Skipping {job.role} at {job.company} (not Easy Apply)")
+                    continue
+                jobs.append(job)
+        return jobs
+
+    # -- browser helpers --------------------------------------------------
+    def _pause(self):
+        low, high = self._delay
+        self._sleep(random.uniform(low, high))
+
+    def _scroll_results(self, steps: int = 6):
+        """Scroll the page and any scrollable results list to load lazy cards."""
+        script = """
+            const els = [document.scrollingElement, ...document.querySelectorAll('main, ul, div')]
+              .filter(e => e && e.scrollHeight > e.clientHeight + 50);
+            els.forEach(e => e.scrollTop = e.scrollHeight);
+        """
+        for _ in range(steps):
+            try:
+                self.driver.execute_script(script)
+            except Exception:
+                break
+            self._sleep(0.8)
+
+    def _page_text(self) -> str:
+        try:
+            return self.driver.execute_script("return document.body ? document.body.innerText : ''") or ""
+        except Exception:
+            return ""
+
+
+def save_jobs(jobs: List[Job], output_dir: Path) -> Path:
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / "crawled_jobs.json"
+    path.write_text(json.dumps([asdict(j) for j in jobs], indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
