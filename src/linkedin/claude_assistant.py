@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.storage.app_prompts import report_issue
+
 try:
     from src.logging import logger
 except Exception:  # pragma: no cover
@@ -205,17 +207,27 @@ class ClaudeAssistant:
                 "format": {"type": "json_schema", "schema": schema},
             },
         )
+        context = {"model": self.model, "effort": self.effort, "request_excerpt": user[:1500]}
         if response.stop_reason == "refusal":
+            details = getattr(response, "stop_details", None)
             logger.warning("Claude declined the request; leaving this item unscored.")
+            report_issue("error", "linkedin.claude_assistant.structured",
+                         f"Claude declined a request (category: {getattr(details, 'category', None)})",
+                         severity="low", context=context)
             return None
         if response.stop_reason == "max_tokens":
             logger.warning("Claude's answer was cut off (max_tokens); leaving this item unscored.")
+            report_issue("error", "linkedin.claude_assistant.structured",
+                         f"Claude's answer hit max_tokens={max_tokens}", context=context)
             return None
         text = next((b.text for b in response.content if getattr(b, "type", "") == "text"), "")
         try:
             return json.loads(text)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
             logger.warning("Claude returned text that is not valid JSON; leaving this item unscored.")
+            report_issue("error", "linkedin.claude_assistant.structured",
+                         "Claude returned text that is not valid JSON", exc=exc,
+                         context={**context, "response_text": (text or "")[:1500]})
             return None
 
     def score_job(self, job, resume_text: str, preferences: Optional[dict] = None) -> Optional[JobScore]:
@@ -246,6 +258,16 @@ class ClaudeAssistant:
         user = (f"<situation>\n{context}\n</situation>\n<question>{question}</question>\n"
                 "<options>\n" + "\n".join(f"- {o}" for o in options) + "\n</options>")
         data = self.structured(DIRECTION_SYSTEM_PROMPT, user, DIRECTION_SCHEMA, max_tokens=2048)
+        if data and data.get("choice") not in options:
+            report_issue("ambiguity", "linkedin.claude_assistant.ask_direction",
+                         f"Claude answered {data.get('choice')!r}, which is not one of the options",
+                         severity="low", context={"question": question, "options": options})
         if not data or data.get("choice") not in options:
             return None
+        if data.get("confidence") == "low":
+            report_issue("ambiguity", "linkedin.claude_assistant.ask_direction",
+                         f"Claude was unsure: {question}", severity="low",
+                         context={"question": question, "options": options, "choice": data.get("choice"),
+                                  "reason": data.get("reason"),
+                                  "page_snippet": context})
         return data

@@ -50,3 +50,34 @@ much cheaper screen, or keep `claude-opus-5-5` for the best judgment.
 - The hiring-team card's layout was not verified on a live account in this change;
   the parser falls back to text only if the profile links aren't found, and logs
   nothing when the card is absent.
+
+## Self-reported issues for AI fixing (`app_prompts`)
+
+Every exception, logged error and crawling ambiguity is written to the MongoDB
+collection `app_prompts` (override with `MONGODB_PROMPTS_COLLECTION`), so an AI
+coding tool can pick issues up and fix them.
+
+| Field | Meaning |
+|---|---|
+| `_id` | fingerprint of the issue (same issue on different jobs = same record) |
+| `type` | `exception`, `error` or `ambiguity` |
+| `severity` | `low`, `medium`, `high`, `critical` |
+| `component` | module / function where it happened |
+| `message`, `exception_type`, `stack_trace`, `expected` | what went wrong and what should have happened |
+| `context` | job id/URL, page URL, search URL, page-text or dialog snippet (≤ 4,000 chars) |
+| `config_snapshot`, `environment` | config in effect (secret-looking keys removed), git commit, Python, OS |
+| `prompt` | ready-to-use instructions for an AI tool to fix it |
+| `occurrences`, `created_at`, `last_seen`, `reopened_count` | how often and when |
+| `issue_addressed` | `false` until fixed; set back to `false` if it happens again |
+| `addressed_at`, `addressed_by`, `resolution_notes` | filled in when it's fixed |
+
+Captured automatically: any `logger.error` / `logger.exception` in the app and
+uncaught exceptions, plus crawler-specific events (unreadable job pages,
+pages the parsers couldn't read so Claude had to, unknown apply method, empty
+first results page, unexpected dialogs, Claude refusals / invalid answers /
+low-confidence directions, MongoDB write failures). API keys, tokens,
+passwords and credentials in URIs are redacted. Reporting never stops the
+crawl; without MongoDB, issues are only logged.
+
+In Claude Code, the `jobs-mongo` MCP server offers `list_open_prompts`,
+`get_app_prompt` and `mark_prompt_addressed`, e.g. "fix the open app_prompts".
