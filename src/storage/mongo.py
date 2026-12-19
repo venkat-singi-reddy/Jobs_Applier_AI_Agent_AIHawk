@@ -6,6 +6,7 @@ Connection settings come from the environment, never from the repository:
 ``MONGODB_URI``                    e.g. ``mongodb://localhost:27017`` or an Atlas URI
 ``MONGODB_DB``                     database name (optional if the URI names one)
 ``MONGODB_RECRUITERS_COLLECTION``  defaults to ``recruiter_details``
+``MONGODB_PROMPTS_COLLECTION``     defaults to ``app_prompts``
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ except Exception:  # pragma: no cover
     logger = logging.getLogger(__name__)
 
 DEFAULT_RECRUITERS_COLLECTION = "recruiter_details"
+DEFAULT_PROMPTS_COLLECTION = "app_prompts"
 SOURCE_LINKEDIN = "linkedin"
 
 
@@ -41,6 +43,9 @@ def mongo_settings(preferences: Optional[dict] = None) -> dict:
         "recruiters_collection": (os.environ.get("MONGODB_RECRUITERS_COLLECTION")
                                   or block.get("recruiters_collection")
                                   or DEFAULT_RECRUITERS_COLLECTION),
+        "prompts_collection": (os.environ.get("MONGODB_PROMPTS_COLLECTION")
+                               or block.get("prompts_collection")
+                               or DEFAULT_PROMPTS_COLLECTION),
     }
 
 

@@ -34,6 +34,7 @@ from src.linkedin.apply_link import (
     unwrap_redirect,
 )
 from src.linkedin.recruiter import HIRING_TEAM_SCRIPT, RecruiterInfo, extract_hiring_team
+from src.storage.app_prompts import report_issue
 from src.linkedin.search_url import (
     JobSearchQuery,
     LINKEDIN_BASE_URL,
@@ -245,6 +246,15 @@ class LinkedInJobCrawler:
             self._pause()
             self._scroll_results()
             new = [i for i in extract_job_ids(self.driver.page_source) if i not in ids]
+            if page == 0 and not new:
+                report_issue(
+                    "ambiguity", "linkedin.job_crawler.collect_job_ids",
+                    "The first results page of a search returned no job IDs. Either the search "
+                    "has no results or LinkedIn changed the result-card markup.",
+                    severity="medium", expected="Job IDs from job-card-component-ref-<id> or /jobs/view/<id> links",
+                    context={"search_url": url, "page_url": self.driver.current_url,
+                             "page_snippet": self._page_text()},
+                )
             logger.info(f"Page {page + 1}: {len(new)} new jobs")
             if not new:
                 break
@@ -278,6 +288,13 @@ class LinkedInJobCrawler:
             job.external_apply_url = self._external_apply_url()
             if job.external_apply_url and not job.apply_method:
                 job.apply_method = "External"
+        if not job.apply_method:
+            report_issue(
+                "ambiguity", "linkedin.job_crawler.detect_apply_method",
+                f"Could not tell how to apply to job {job_id} (no Easy Apply or Apply button found).",
+                severity="medium", expected="'Easy Apply', 'External' or 'Closed'",
+                context={**self._issue_context(job_id, job), "page_snippet": text[:4000]},
+            )
         recruiters = extract_hiring_team(text, self._hiring_team_links())
         for person in recruiters:
             person.company, person.role = job.company, job.role
@@ -307,6 +324,9 @@ class LinkedInJobCrawler:
                     job, recruiters = self.fetch_job_details(job_id)
                 except Exception as exc:  # keep crawling on a single bad page
                     logger.warning(f"Could not read job {job_id}: {exc}")
+                    report_issue("exception", "linkedin.job_crawler.fetch_job_details",
+                                 f"Could not read job {job_id}: {exc}", exc=exc,
+                                 context=self._issue_context(job_id))
                     continue
                 self._capture_recruiters(recruiters)
                 reason = is_blacklisted(job, self.preferences)
@@ -331,6 +351,9 @@ class LinkedInJobCrawler:
             score = self.assistant.score_job(job, self.resume_text, self.preferences)
         except Exception as exc:  # an API error must not stop the crawl
             logger.warning(f"Claude could not score {job.role} at {job.company}: {exc}")
+            report_issue("exception", "linkedin.job_crawler._score",
+                         f"Claude could not score {job.role} at {job.company}: {exc}", exc=exc,
+                         context=self._issue_context(job.job_id, job))
             return None
         if score is not None:
             self.scores[job.job_id] = score
@@ -347,6 +370,9 @@ class LinkedInJobCrawler:
             added = self.recruiter_store.save(recruiters)
         except Exception as exc:  # a database hiccup must not stop the crawl
             logger.warning(f"Could not save recruiters to MongoDB: {exc}")
+            report_issue("exception", "storage.mongo.RecruiterStore.save",
+                         f"Could not save recruiters to MongoDB: {exc}", exc=exc,
+                         context={"recruiters": [r.to_dict() for r in recruiters][:5]})
             return
         logger.info(f"Saved {len(recruiters)} recruiter(s), {added} new: {', '.join(r.name for r in recruiters)}")
 
@@ -358,12 +384,25 @@ class LinkedInJobCrawler:
             if idx != -1:
                 top = page_text[:idx + 1500]
                 break
+        missing = [k for k in ("role", "company", "apply_method") if not getattr(job, k)]
+        report_issue(
+            "ambiguity", "linkedin.job_crawler.fetch_job_details",
+            f"The parsers could not read {', '.join(missing)} from job page {job.job_id}; "
+            "Claude was asked to read the page.",
+            severity="medium",
+            expected="parse_document_title / detect_apply_method find the role, company and apply method",
+            context={**self._issue_context(job.job_id, job), "page_snippet": top,
+                     "document_title": getattr(self.driver, "title", "")},
+        )
         try:
             found = self.assistant.resolve_job_page(
                 top, {"role": job.role, "company": job.company, "location": job.location,
                       "apply_method": job.apply_method})
         except Exception as exc:
             logger.warning(f"Claude could not read job {job.job_id}: {exc}")
+            report_issue("exception", "linkedin.job_crawler._resolve_with_claude",
+                         f"Claude could not read job {job.job_id}: {exc}", exc=exc,
+                         context=self._issue_context(job.job_id, job))
             return
         if not found:
             return
@@ -424,6 +463,9 @@ class LinkedInJobCrawler:
             return url if is_external(url) else ""
         except Exception as exc:
             logger.warning(f"Could not open the external apply link: {exc}")
+            report_issue("exception", "linkedin.job_crawler._click_external_apply",
+                         f"Could not open the external apply link: {exc}", exc=exc,
+                         context={"page_url": getattr(driver, "current_url", "")})
             if original is not None:
                 try:
                     driver.switch_to.window(original)
@@ -442,6 +484,18 @@ class LinkedInJobCrawler:
             return []
         labels = [b.text.strip() for b in dialog_buttons]
         choice = None
+        try:
+            dialog_snapshot = self.driver.find_element(By.XPATH, "//*[@role='dialog']").text
+        except Exception:
+            dialog_snapshot = ""
+        report_issue(
+            "ambiguity", "linkedin.job_crawler._continue_through_dialog",
+            "LinkedIn showed a dialog after clicking an external Apply button: buttons "
+            + ", ".join(repr(l) for l in labels),
+            severity="low", expected="The Apply click opens the employer site in a new tab",
+            context={"page_url": self.driver.current_url, "page_snippet": dialog_snapshot,
+                     "buttons": labels},
+        )
         if self.assistant is not None:
             try:
                 dialog_text = self.driver.find_element(By.XPATH, "//*[@role='dialog']").text
@@ -481,6 +535,13 @@ class LinkedInJobCrawler:
             except Exception:
                 break
             self._sleep(0.8)
+
+    def _issue_context(self, job_id: str = "", job: Optional[Job] = None) -> dict:
+        ctx = {"job_id": job_id, "job_url": job_view_url(job_id) if job_id else "",
+               "page_url": getattr(self.driver, "current_url", "")}
+        if job is not None:
+            ctx.update(role=job.role, company=job.company, apply_method=job.apply_method)
+        return ctx
 
     def _hiring_team_links(self) -> List[dict]:
         try:

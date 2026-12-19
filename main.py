@@ -631,6 +631,24 @@ def crawl_linkedin_jobs(parameters: dict):
         driver.quit()
 
 
+def _configure_issue_capture(config: dict):
+    """Record every error, exception and crawling ambiguity in MongoDB
+    ``app_prompts`` (falls back to logging only when MongoDB isn't set up)."""
+    from src.storage import app_prompts
+    from src.storage.mongo import get_database, mongo_settings
+
+    settings = mongo_settings(config)
+    collection = None
+    try:
+        db = get_database(settings["uri"], settings["database"])
+        collection = db[settings["prompts_collection"]]
+        collection.find_one({}, {"_id": 1})  # fail fast if the server is unreachable
+    except Exception as exc:
+        logger.warning(f"Issues will only be logged, not saved to app_prompts: {exc}")
+        collection = None
+    app_prompts.configure(collection, config)
+
+
 def handle_inquiries(selected_actions: List[str], parameters: dict, llm_api_key: str):
     """
     Decide which function to call based on the selected user actions.
@@ -711,6 +729,7 @@ def main():
         config["uploads"] = FileManager.get_uploads(plain_text_resume_file)
         config["outputFileDirectory"] = output_folder
         config["secretsFile"] = secrets_file
+        _configure_issue_capture(config)
 
         # Interactive prompt for user to select actions
         selected_actions = prompt_user_action()
