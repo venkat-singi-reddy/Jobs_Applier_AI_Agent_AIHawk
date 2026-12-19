@@ -2,7 +2,7 @@ import base64
 import sys
 from pathlib import Path
 import traceback
-from typing import List, Optional, Tuple, Dict
+from typing import Any, Dict, List, Optional, Tuple
 
 import click
 import inquirer
@@ -174,6 +174,28 @@ class ConfigValidator:
         profile_dir = settings.get("chrome_profile_dir")
         if profile_dir is not None and not isinstance(profile_dir, str):
             raise ConfigError(f"linkedin_search.chrome_profile_dir must be a string in {config_path}")
+        cls._validate_claude_settings(settings.get("claude"), config_path)
+
+    @staticmethod
+    def _validate_claude_settings(claude: Any, config_path: Path):
+        """Validate the optional ``linkedin_search.claude`` block."""
+        if claude is None:
+            return
+        if not isinstance(claude, dict):
+            raise ConfigError(f"linkedin_search.claude must be a mapping in {config_path}")
+        if "enabled" in claude and not isinstance(claude["enabled"], bool):
+            raise ConfigError(f"linkedin_search.claude.enabled must be a boolean in {config_path}")
+        model = claude.get("model")
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            raise ConfigError(f"linkedin_search.claude.model must be a model name in {config_path}")
+        effort = claude.get("effort")
+        if effort is not None and effort not in ("low", "medium", "high", "xhigh", "max"):
+            raise ConfigError(
+                f"linkedin_search.claude.effort must be low, medium, high, xhigh or max in {config_path}")
+        min_score = claude.get("min_score")
+        if min_score is not None and (isinstance(min_score, bool) or not isinstance(min_score, int)
+                                      or not 0 <= min_score <= 10):
+            raise ConfigError(f"linkedin_search.claude.min_score must be an integer 0-10 in {config_path}")
 
     @classmethod
     def _validate_experience_levels(cls, experience_levels: dict, config_path: Path):
@@ -549,20 +571,47 @@ def show_linkedin_search_urls(parameters: dict):
 
 
 def crawl_linkedin_jobs(parameters: dict):
-    """Open LinkedIn, run every configured search and save the jobs found."""
+    """Open LinkedIn, run every configured search and save the jobs found.
+
+    With ``linkedin_search.claude.enabled`` Claude scores each job against the
+    resume and jobs below ``min_score`` are skipped. Every job looked at and
+    every recruiter captured are logged to CSV/JSON next to crawled_jobs.json.
+    """
     from config import JOB_APPLICATIONS_DIR
+    from src.linkedin.claude_assistant import ClaudeAssistant, api_key_from_secrets, claude_settings
     from src.linkedin.job_crawler import LinkedInJobCrawler, save_jobs
+    from src.linkedin.run_log import CrawlLog
 
     settings = parameters.get("linkedin_search") or {}
+    output_dir = Path(parameters.get("outputFileDirectory") or "data_folder/output") / JOB_APPLICATIONS_DIR
+    claude = claude_settings(parameters)
+    assistant, resume_text = None, ""
+    if claude["enabled"]:
+        assistant = ClaudeAssistant(
+            model=claude["model"],
+            effort=claude["effort"],
+            api_key=api_key_from_secrets(parameters.get("secretsFile")),
+        )
+        resume_file = (parameters.get("uploads") or {}).get("plainTextResume")
+        if resume_file:
+            resume_text = Path(resume_file).read_text(encoding="utf-8")
+        logger.info(f"Claude job scoring on ({claude['model']}, min score {claude['min_score']}).")
+
     driver = init_browser(profile_dir=settings.get("chrome_profile_dir") or None)
     try:
-        crawler = LinkedInJobCrawler(driver, parameters)
+        crawler = LinkedInJobCrawler(
+            driver, parameters,
+            assistant=assistant, resume_text=resume_text,
+            min_score=claude["min_score"] if assistant else 0,
+            log=CrawlLog(output_dir),
+        )
         crawler.ensure_logged_in()
         jobs = crawler.crawl()
-        output_dir = Path(parameters.get("outputFileDirectory") or "data_folder/output") / JOB_APPLICATIONS_DIR
-        path = save_jobs(jobs, output_dir)
+        path = save_jobs(jobs, output_dir, scores=crawler.scores)
         logger.info(f"Saved {len(jobs)} jobs to {path}")
         print(f"Saved {len(jobs)} jobs to {path}")
+        print(f"Job log: {output_dir / 'jobs_log.csv'}")
+        print(f"Recruiters captured this run: {len(crawler.recruiters)} ({output_dir / 'recruiters.csv'})")
         return jobs
     finally:
         driver.quit()
@@ -647,6 +696,7 @@ def main():
         # Prepare parameters
         config["uploads"] = FileManager.get_uploads(plain_text_resume_file)
         config["outputFileDirectory"] = output_folder
+        config["secretsFile"] = secrets_file
 
         # Interactive prompt for user to select actions
         selected_actions = prompt_user_action()
