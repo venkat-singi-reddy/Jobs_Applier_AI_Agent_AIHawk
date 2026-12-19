@@ -272,9 +272,15 @@ class LinkedInJobCrawler:
         jobs: List[Job] = []
         seen = set()
         max_jobs = int(self.settings["max_jobs"])
+        # max_jobs caps the job pages opened (and Claude calls made) across all
+        # queries, not only the jobs kept, so filtering never raises activity.
         for query in queries_from_preferences(self.preferences):
+            if len(seen) >= max_jobs:
+                break
             for job_id in self.collect_job_ids(query):
-                if job_id in seen or len(jobs) >= max_jobs:
+                if len(seen) >= max_jobs:
+                    break
+                if job_id in seen:
                     continue
                 seen.add(job_id)
                 try:

@@ -155,3 +155,17 @@ def test_crawl_scores_filters_and_logs(tmp_path):
 
     path = save_jobs(jobs, tmp_path, scores=crawler.scores)
     assert json.loads(path.read_text())[0]["claude_score"]["score"] == 8
+
+
+def test_max_jobs_caps_opened_jobs_across_queries(tmp_path):
+    prefs = {"positions": ["Engineer", "Developer"], "locations": ["Germany"],
+             "linkedin_search": {"max_pages": 1, "max_jobs": 1}}
+    driver = HiringDriver()
+    crawler = LinkedInJobCrawler(
+        driver, prefs, sleep=lambda _: None, page_load_delay=(0, 0),
+        assistant=ScriptedAssistant({"2000001": 2, "2000002": 2}), min_score=6,
+    )
+    assert crawler.crawl() == []
+    opened = [u for u in driver.visited if "/jobs/view/" in u]
+    assert len(opened) == 1  # a filtered job still counts toward max_jobs
+    assert len([u for u in driver.visited if "search-results" in u]) == 1
