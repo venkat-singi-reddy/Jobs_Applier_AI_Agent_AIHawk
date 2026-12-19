@@ -128,8 +128,19 @@ class MetadataCache:
 
 # --- recruiters ------------------------------------------------------------
 
-RECRUITER_FIELDS = ("name", "title", "profile_url", "company", "role", "job_id", "job_url",
+RECRUITER_FIELDS = ("name", "title", "profile_url", "email", "company", "role", "job_id", "job_url",
                     "is_job_poster", "apply_method", "external_apply_url", "location")
+
+# Other spellings of our fields that an existing collection may use. The first
+# one found in the collection wins; otherwise the first alias is used.
+FIELD_ALIASES: Dict[str, tuple] = {
+    "name": ("recruiter_name", "name", "full_name"),
+    "profile_url": ("linkedin_url", "profile_url", "linkedin_profile", "linkedin"),
+    "title": ("recruiter_title", "title", "headline", "designation"),
+    "company": ("company", "company_name"),
+    "email": ("email", "email_address"),
+}
+JOB_FIELDS = ("role", "job_id", "job_url", "apply_method", "external_apply_url", "location", "is_job_poster")
 
 
 def _norm(key: str) -> str:
@@ -137,55 +148,71 @@ def _norm(key: str) -> str:
 
 
 def match_existing_fields(existing: Iterable[str], wanted: Iterable[str] = RECRUITER_FIELDS) -> Dict[str, str]:
-    """Map our field names to the collection's spelling (``profileUrl`` for
-    ``profile_url`` and so on), so new documents look like the existing ones."""
+    """Map our field names to the collection's spelling (``linkedin_url`` for
+    ``profile_url``, ``profileUrl`` for ``profile_url`` and so on), so new
+    documents look like the existing ones."""
     by_norm = {}
     for key in existing:
         if "." not in key:
             by_norm.setdefault(_norm(key), key)
-    return {field: by_norm.get(_norm(field), field) for field in wanted}
+    mapping = {}
+    for field in wanted:
+        aliases = FIELD_ALIASES.get(field, (field,))
+        found = next((by_norm[_norm(a)] for a in aliases if _norm(a) in by_norm), None)
+        mapping[field] = found or aliases[0]
+    return mapping
 
 
 class RecruiterStore:
-    """Upserts recruiters into ``recruiter_details`` with ``source: linkedin``.
+    """Upserts recruiters into ``recruiter_details``.
 
-    One document per (profile, job). The collection's metadata is read once
-    when the store opens so existing field names are reused.
+    One document per recruiter, matched by LinkedIn profile URL (or, without
+    one, by name + company). New documents get ``source: "linkedin"`` and an
+    ``email`` field (null until known). Email is never used as a key and no
+    unique index is created. Each job the recruiter posted is added to
+    ``linkedin_jobs``; the latest job is also stored at the top level. The
+    collection's metadata is read once when the store opens so existing field
+    names are reused.
     """
 
     def __init__(self, db, collection: str = DEFAULT_RECRUITERS_COLLECTION,
                  metadata: Optional[MetadataCache] = None):
         self.collection = db[collection]
         meta = (metadata or MetadataCache(db)).get(collection)
-        self.field_map = match_existing_fields(f["name"] for f in meta["fields"])
-        self.source_field = match_existing_fields((f["name"] for f in meta["fields"]), ["source"])["source"]
+        names = [f["name"] for f in meta["fields"]]
+        self.field_map = match_existing_fields(names)
+        self.source_field = match_existing_fields(names, ["source"])["source"]
         if meta["document_count"]:
             renamed = {k: v for k, v in self.field_map.items() if k != v}
             logger.info(f"{collection}: {meta['document_count']} documents; "
                         f"using existing field names {renamed or 'as is'}")
 
-    def _doc(self, data: dict) -> dict:
-        return {self.field_map.get(k, k): v for k, v in data.items() if k in RECRUITER_FIELDS}
-
     def save(self, recruiters: Iterable) -> int:
         """Upsert recruiters; returns how many documents were new."""
+        f = self.field_map
         new = 0
         now = datetime.now(timezone.utc)
         for person in recruiters:
             data = person.to_dict() if hasattr(person, "to_dict") else dict(person)
-            doc = self._doc(data)
-            key_field = "profile_url" if data.get("profile_url") else "name"
-            query = {
-                self.source_field: SOURCE_LINKEDIN,
-                self.field_map[key_field]: data.get(key_field, ""),
-                self.field_map["job_id"]: data.get("job_id", ""),
-            }
-            if key_field == "name":
-                query[self.field_map["company"]] = data.get("company", "")
+            if data.get("profile_url"):
+                query = {f["profile_url"]: data["profile_url"]}
+            elif data.get("name"):
+                query = {f["name"]: data["name"], f["company"]: data.get("company", "")}
+            else:
+                continue
+            update_set = {f[k]: data.get(k, "") for k in ("name", "title", "profile_url", "company")
+                          if data.get(k)}
+            update_set.update({f[k]: data.get(k, "") for k in JOB_FIELDS})
+            update_set["updated_at"] = now
+            on_insert = {self.source_field: SOURCE_LINKEDIN, "captured_at": now}
+            if data.get("email"):
+                update_set[f["email"]] = data["email"]
+            else:
+                on_insert[f["email"]] = None  # never overwrite an email found elsewhere
+            job = {k: data.get(k, "") for k in JOB_FIELDS}
             result = self.collection.update_one(
                 query,
-                {"$set": {**doc, self.source_field: SOURCE_LINKEDIN, "updated_at": now},
-                 "$setOnInsert": {"captured_at": now}},
+                {"$set": update_set, "$setOnInsert": on_insert, "$addToSet": {"linkedin_jobs": job}},
                 upsert=True,
             )
             if result.upserted_id is not None:

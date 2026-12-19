@@ -142,12 +142,16 @@ def test_crawl_scores_filters_and_saves_recruiters(tmp_path):
     assert [j.job_id for j in jobs] == ["2000001"]
     assert jobs[0].recruiter_link == "https://www.linkedin.com/in/jane-doe-123/"
 
-    docs = list(db.recruiter_details.find({}, {"_id": 0}).sort("job_id", 1))
-    assert [(d["name"], d["job_id"], d["company"], d["source"]) for d in docs] == [
-        ("Jane Doe", "2000001", "Acme", "linkedin"), ("Jane Doe", "2000002", "Acme", "linkedin")]
+    docs = list(db.recruiter_details.find({}, {"_id": 0}))
+    assert len(docs) == 1  # one document per recruiter
+    jane = docs[0]
+    assert (jane["recruiter_name"], jane["linkedin_url"], jane["company"], jane["source"]) == (
+        "Jane Doe", "https://www.linkedin.com/in/jane-doe-123/", "Acme", "linkedin")
+    assert "email" in jane and jane["email"] is None
+    assert [j["job_id"] for j in jane["linkedin_jobs"]] == ["2000001", "2000002"]
     # A second run updates instead of duplicating.
     assert RecruiterStore(db).save(crawler.recruiters) == 0
-    assert db.recruiter_details.count_documents({}) == 2
+    assert db.recruiter_details.count_documents({}) == 1
     assert not list(tmp_path.iterdir())  # no CSV/JSON files
 
     path = save_jobs(jobs, tmp_path, scores=crawler.scores)

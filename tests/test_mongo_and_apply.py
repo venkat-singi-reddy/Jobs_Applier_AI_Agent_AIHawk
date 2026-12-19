@@ -21,23 +21,42 @@ from src.storage.mongo import MetadataCache, RecruiterStore, collection_metadata
 
 def test_metadata_and_existing_field_names():
     db = mongomock.MongoClient()["jobs"]
-    db.recruiter_details.insert_one({"fullName": "Old", "name": "Old", "profileUrl": "u", "jobId": "1",
-                                     "source": "manual", "meta": {"tags": ["a"]}})
+    db.recruiter_details.create_index("email")  # existing non-unique index
+    db.recruiter_details.insert_one({"recruiter_name": "Old", "linkedin_url": "https://www.linkedin.com/in/old/",
+                                     "email": "old@acme.com", "source": "gmail", "meta": {"tags": ["a"]}})
     meta = collection_metadata(db, "recruiter_details")
     names = {f["name"] for f in meta["fields"]}
-    assert {"profileUrl", "jobId", "meta.tags"} <= names and meta["document_count"] == 1
+    assert {"recruiter_name", "linkedin_url", "meta.tags"} <= names and meta["document_count"] == 1
     mapping = match_existing_fields(names)
-    assert mapping["profile_url"] == "profileUrl" and mapping["job_id"] == "jobId"
-    assert mapping["title"] == "title"
+    assert mapping["profile_url"] == "linkedin_url" and mapping["name"] == "recruiter_name"
+    assert mapping["title"] == "recruiter_title" and mapping["job_id"] == "job_id"
+    assert match_existing_fields(["profileUrl"])["profile_url"] == "profileUrl"
 
     store = RecruiterStore(db)
-    person = RecruiterInfo(name="Jane", profile_url="https://www.linkedin.com/in/jane/", job_id="9",
-                           company="Acme", external_apply_url="https://jobs.acme.com/1")
-    assert store.save([person]) == 1
-    doc = db.recruiter_details.find_one({"profileUrl": "https://www.linkedin.com/in/jane/"})
-    assert doc["source"] == "linkedin" and doc["jobId"] == "9" and "profile_url" not in doc
-    assert doc["external_apply_url"] == "https://jobs.acme.com/1"
-    assert store.save([person]) == 0
+    jane = RecruiterInfo(name="Jane", profile_url="https://www.linkedin.com/in/jane/", job_id="9",
+                         company="Acme", external_apply_url="https://jobs.acme.com/1")
+    assert store.save([jane]) == 1
+    doc = db.recruiter_details.find_one({"linkedin_url": "https://www.linkedin.com/in/jane/"})
+    assert doc["source"] == "linkedin" and doc["job_id"] == "9" and doc["email"] is None
+    assert "profile_url" not in doc and doc["external_apply_url"] == "https://jobs.acme.com/1"
+    assert store.save([jane]) == 0
+
+    # Same email on two recruiters is fine: email is not a key.
+    a = RecruiterInfo(name="A", profile_url="https://www.linkedin.com/in/a/", email="jobs@acme.com")
+    b = RecruiterInfo(name="B", profile_url="https://www.linkedin.com/in/b/", email="jobs@acme.com")
+    assert store.save([a, b]) == 2
+
+    # An existing record keeps its email and source; the LinkedIn job is added.
+    old = RecruiterInfo(name="Old", profile_url="https://www.linkedin.com/in/old/", job_id="7", company="Acme")
+    assert store.save([old]) == 0
+    doc = db.recruiter_details.find_one({"linkedin_url": "https://www.linkedin.com/in/old/"})
+    assert doc["email"] == "old@acme.com" and doc["source"] == "gmail"
+    assert [j["job_id"] for j in doc["linkedin_jobs"]] == ["7"]
+
+    # Without a profile URL: matched by name + company.
+    nolink = RecruiterInfo(name="Sam", company="Acme", job_id="1")
+    assert store.save([nolink]) == 1 and store.save([nolink]) == 0
+    assert not any(i.get("unique") for i in db.recruiter_details.index_information().values())
 
 
 def test_metadata_cache_reads_once():

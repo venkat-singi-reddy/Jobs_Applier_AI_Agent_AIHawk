@@ -46,6 +46,7 @@ class RecruiterInfo:
     name: str
     title: str = ""
     profile_url: str = ""
+    email: str = ""          # LinkedIn rarely shows one; stored as null when empty
     company: str = ""
     role: str = ""           # the job they posted
     job_id: str = ""
