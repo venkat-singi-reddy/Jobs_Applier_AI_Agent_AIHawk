@@ -68,7 +68,9 @@ class BrokenCollection:
 
 
 def test_reporting_never_raises():
-    assert IssueReporter(BrokenCollection()).report("error", "x", "y") is None
+    reporter = IssueReporter(BrokenCollection())
+    assert reporter.report("error", "x", "y") is None
+    assert reporter.collection is None  # stops retrying an unreachable database
     assert IssueReporter(None).report("error", "x", "y") is None
 
 

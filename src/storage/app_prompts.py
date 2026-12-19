@@ -173,7 +173,9 @@ class IssueReporter:
         try:
             return self._report(kind, component, message, exc, severity, context or {}, expected)
         except Exception as report_exc:
-            logger.warning(f"Could not record issue in {COLLECTION}: {report_exc}; issue was: {message}")
+            logger.warning(f"Could not record issue in {COLLECTION}: {report_exc}; issue was: {message}. "
+                           "Further issues will only be logged this run.")
+            self.collection = None  # don't wait on an unreachable database again
             return None
         finally:
             self._busy.on = False

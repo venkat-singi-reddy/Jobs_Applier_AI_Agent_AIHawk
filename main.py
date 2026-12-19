@@ -641,8 +641,7 @@ def _configure_issue_capture(config: dict):
     collection = None
     try:
         db = get_database(settings["uri"], settings["database"])
-        collection = db[settings["prompts_collection"]]
-        collection.find_one({}, {"_id": 1})  # fail fast if the server is unreachable
+        collection = db[settings["prompts_collection"]]  # connects lazily, on the first issue
     except Exception as exc:
         logger.warning(f"Issues will only be logged, not saved to app_prompts: {exc}")
         collection = None
