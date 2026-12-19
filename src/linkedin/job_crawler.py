@@ -24,6 +24,15 @@ from pathlib import Path
 from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 from src.job import Job
+from src.linkedin.apply_link import (
+    APPLY_BUTTON_SCRIPT,
+    EXTERNAL_APPLY_BUTTON_XPATH,
+    extract_company_apply_url,
+    has_apply_button,
+    is_external,
+    pick_apply_href,
+    unwrap_redirect,
+)
 from src.linkedin.recruiter import HIRING_TEAM_SCRIPT, RecruiterInfo, extract_hiring_team
 from src.linkedin.search_url import (
     JobSearchQuery,
@@ -170,15 +179,17 @@ class LinkedInJobCrawler:
     * ``assistant`` (:class:`~src.linkedin.claude_assistant.ClaudeAssistant`)
       scores each job against ``resume_text``; jobs below ``min_score`` are
       skipped.
-    * ``log`` (:class:`~src.linkedin.run_log.CrawlLog`) records every job
-      looked at and every recruiter captured to CSV/JSON.
+      It also reads job pages the parsers can't, and is asked for direction
+      when the crawler hits a situation its rules don't cover.
+    * ``recruiter_store`` (:class:`~src.storage.mongo.RecruiterStore`) saves
+      every recruiter captured to MongoDB.
     """
 
     def __init__(self, driver, preferences: dict,
                  sleep: Callable[[float], None] = time.sleep,
                  page_load_delay: Sequence[float] = (2.5, 5.0),
                  assistant=None, resume_text: str = "", min_score: int = 0,
-                 log=None):
+                 recruiter_store=None):
         self.driver = driver
         self.preferences = preferences
         self.settings = search_settings(preferences)
@@ -187,7 +198,8 @@ class LinkedInJobCrawler:
         self.assistant = assistant
         self.resume_text = resume_text
         self.min_score = int(min_score or 0)
-        self.log = log
+        self.recruiter_store = recruiter_store
+        self.open_external_apply = bool(self.settings.get("open_external_apply", True))
         self.recruiters: List[RecruiterInfo] = []
         self.scores = {}
 
@@ -260,10 +272,18 @@ class LinkedInJobCrawler:
             description=extract_description(text),
             job_id=job_id,
         )
+        if self.assistant is not None and not (job.role and job.company and job.apply_method):
+            self._resolve_with_claude(job, text)
+        if job.apply_method != "Easy Apply":
+            job.external_apply_url = self._external_apply_url()
+            if job.external_apply_url and not job.apply_method:
+                job.apply_method = "External"
         recruiters = extract_hiring_team(text, self._hiring_team_links())
         for person in recruiters:
-            person.company, person.role = company, role
+            person.company, person.role = job.company, job.role
             person.job_id, person.job_url = job_id, url
+            person.location, person.apply_method = job.location, job.apply_method
+            person.external_apply_url = job.external_apply_url
         if recruiters:
             job.recruiter_link = next((p.profile_url for p in recruiters if p.profile_url), "")
         return job, recruiters
@@ -290,6 +310,8 @@ class LinkedInJobCrawler:
                     continue
                 self._capture_recruiters(recruiters)
                 reason = is_blacklisted(job, self.preferences)
+                if not reason and job.apply_method == "Closed":
+                    reason = "no longer accepting applications"
                 if not reason and self.settings["easy_apply_only"] and job.apply_method not in ("Easy Apply", ""):
                     reason = "not Easy Apply"
                 score = None
@@ -297,8 +319,6 @@ class LinkedInJobCrawler:
                     score = self._score(job)
                     if score is not None and score.score < self.min_score:
                         reason = f"Claude score {score.score} < {self.min_score}"
-                if self.log is not None:
-                    self.log.log_job(job, "skipped" if reason else "kept", reason or "", score, recruiters)
                 if reason:
                     logger.info(f"Skipping {job.role} at {job.company} ({reason})")
                     continue
@@ -321,10 +341,127 @@ class LinkedInJobCrawler:
         if not recruiters:
             return
         self.recruiters.extend(recruiters)
-        if self.log is not None:
-            added = self.log.log_recruiters(recruiters)
-            if added:
-                logger.info(f"Captured {added} new recruiter(s): {', '.join(r.name for r in recruiters)}")
+        if self.recruiter_store is None:
+            return
+        try:
+            added = self.recruiter_store.save(recruiters)
+        except Exception as exc:  # a database hiccup must not stop the crawl
+            logger.warning(f"Could not save recruiters to MongoDB: {exc}")
+            return
+        logger.info(f"Saved {len(recruiters)} recruiter(s), {added} new: {', '.join(r.name for r in recruiters)}")
+
+    def _resolve_with_claude(self, job: Job, page_text: str) -> None:
+        """Fill in what the parsers missed by letting Claude read the page."""
+        top = page_text
+        for heading in _ABOUT_HEADINGS:
+            idx = page_text.find(heading)
+            if idx != -1:
+                top = page_text[:idx + 1500]
+                break
+        try:
+            found = self.assistant.resolve_job_page(
+                top, {"role": job.role, "company": job.company, "location": job.location,
+                      "apply_method": job.apply_method})
+        except Exception as exc:
+            logger.warning(f"Claude could not read job {job.job_id}: {exc}")
+            return
+        if not found:
+            return
+        job.role = job.role or found.get("role", "")
+        job.company = job.company or found.get("company", "")
+        job.location = job.location or found.get("location", "")
+        method = found.get("apply_method", "")
+        if not job.apply_method and method in ("Easy Apply", "External", "Closed"):
+            job.apply_method = method
+        logger.info(f"Claude read job {job.job_id}: {job.role} at {job.company} ({job.apply_method or 'unknown'})")
+
+    # -- external apply ---------------------------------------------------
+    def _external_apply_url(self) -> str:
+        """Employer apply URL: page JSON, then the Apply anchor, then a click."""
+        try:
+            url = extract_company_apply_url(self.driver.page_source)
+        except Exception:
+            url = ""
+        if url:
+            return url
+        try:
+            candidates = self.driver.execute_script(APPLY_BUTTON_SCRIPT) or []
+        except Exception:
+            candidates = []
+        if not isinstance(candidates, list):
+            candidates = []
+        url = pick_apply_href(candidates)
+        # Clicking opens a tab; skip it when external jobs are filtered out anyway.
+        if (url or not self.open_external_apply or self.settings["easy_apply_only"]
+                or not has_apply_button(candidates)):
+            return url
+        return self._click_external_apply()
+
+    def _click_external_apply(self) -> str:
+        """Click Apply, read the URL of the employer tab it opens, close it."""
+        driver = self.driver
+        original = None
+        try:
+            from selenium.webdriver.common.by import By
+
+            original = driver.current_window_handle
+            before = set(driver.window_handles)
+            buttons = [b for b in driver.find_elements(By.XPATH, EXTERNAL_APPLY_BUTTON_XPATH) if b.is_displayed()]
+            if not buttons:
+                return ""
+            buttons[0].click()
+            self._sleep(2.0)
+            new = [h for h in driver.window_handles if h not in before]
+            if not new:
+                new = self._continue_through_dialog(before)
+            if not new:
+                return ""
+            driver.switch_to.window(new[0])
+            self._sleep(3.0)  # let the redirect chain settle
+            url = unwrap_redirect(driver.current_url)
+            driver.close()
+            driver.switch_to.window(original)
+            return url if is_external(url) else ""
+        except Exception as exc:
+            logger.warning(f"Could not open the external apply link: {exc}")
+            if original is not None:
+                try:
+                    driver.switch_to.window(original)
+                except Exception:
+                    pass
+            return ""
+
+    def _continue_through_dialog(self, before: set) -> list:
+        """LinkedIn sometimes shows a dialog (share profile, safety notice) before
+        opening the employer site. Ask Claude which button continues."""
+        from selenium.webdriver.common.by import By
+
+        dialog_buttons = [b for b in self.driver.find_elements(By.XPATH, "//*[@role='dialog']//button")
+                          if b.is_displayed() and b.text.strip()]
+        if not dialog_buttons:
+            return []
+        labels = [b.text.strip() for b in dialog_buttons]
+        choice = None
+        if self.assistant is not None:
+            try:
+                dialog_text = self.driver.find_element(By.XPATH, "//*[@role='dialog']").text
+            except Exception:
+                dialog_text = ""
+            answer = self.assistant.ask_direction(
+                "After clicking Apply on an external job, LinkedIn showed this dialog. "
+                "Which button opens the employer's application page without sharing or "
+                "submitting anything? Choose 'Give up' if none does.",
+                labels + ["Give up"], context=dialog_text)
+            if answer and answer["choice"] != "Give up":
+                choice = answer["choice"]
+                logger.info(f"Claude chose '{choice}' in the apply dialog: {answer['reason']}")
+        else:
+            choice = next((l for l in labels if l.lower() in ("continue", "continue to apply")), None)
+        if not choice:
+            return []
+        dialog_buttons[labels.index(choice)].click()
+        self._sleep(2.0)
+        return [h for h in self.driver.window_handles if h not in before]
 
     # -- browser helpers --------------------------------------------------
     def _pause(self):

@@ -46,11 +46,15 @@ class RecruiterInfo:
     name: str
     title: str = ""
     profile_url: str = ""
+    email: str = ""          # LinkedIn rarely shows one; stored as null when empty
     company: str = ""
     role: str = ""           # the job they posted
     job_id: str = ""
     job_url: str = ""
     is_job_poster: bool = False
+    location: str = ""
+    apply_method: str = ""
+    external_apply_url: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)

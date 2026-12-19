@@ -1,4 +1,3 @@
-import csv
 import json
 from types import SimpleNamespace
 
@@ -6,7 +5,8 @@ from src.job import Job
 from src.linkedin.claude_assistant import ClaudeAssistant, JobScore, claude_settings
 from src.linkedin.job_crawler import LinkedInJobCrawler, save_jobs
 from src.linkedin.recruiter import extract_hiring_team, normalize_profile_url
-from src.linkedin.run_log import CrawlLog
+from src.storage.mongo import RecruiterStore
+import mongomock
 
 
 HIRING_PAGE = """Acme Corp
@@ -129,29 +129,30 @@ class ScriptedAssistant:
         return JobScore.from_dict({**SCORE, "score": self.scores[job.job_id]})
 
 
-def test_crawl_scores_filters_and_logs(tmp_path):
+def test_crawl_scores_filters_and_saves_recruiters(tmp_path):
     prefs = {"positions": ["Engineer"], "locations": ["Germany"],
              "linkedin_search": {"max_pages": 2, "max_jobs": 10}}
-    log = CrawlLog(tmp_path)
+    db = mongomock.MongoClient()["jobs"]
     crawler = LinkedInJobCrawler(
         HiringDriver(), prefs, sleep=lambda _: None, page_load_delay=(0, 0),
         assistant=ScriptedAssistant({"2000001": 8, "2000002": 3}), resume_text="resume",
-        min_score=6, log=log,
+        min_score=6, recruiter_store=RecruiterStore(db),
     )
     jobs = crawler.crawl()
     assert [j.job_id for j in jobs] == ["2000001"]
     assert jobs[0].recruiter_link == "https://www.linkedin.com/in/jane-doe-123/"
 
-    rows = list(csv.DictReader((tmp_path / "jobs_log.csv").open()))
-    assert [(r["job_id"], r["status"], r["score"]) for r in rows] == [
-        ("2000001", "kept", "8"), ("2000002", "skipped", "3")]
-    assert "Claude score 3 < 6" in rows[1]["skip_reason"]
-
-    recruiters = json.loads((tmp_path / "recruiters.json").read_text())
-    assert [(r["name"], r["job_id"], r["company"]) for r in recruiters] == [
-        ("Jane Doe", "2000001", "Acme"), ("Jane Doe", "2000002", "Acme")]
-    # A second run does not duplicate recruiters.
-    assert CrawlLog(tmp_path).log_recruiters(crawler.recruiters) == 0
+    docs = list(db.recruiter_details.find({}, {"_id": 0}))
+    assert len(docs) == 1  # one document per recruiter
+    jane = docs[0]
+    assert (jane["recruiter_name"], jane["linkedin_url"], jane["company"], jane["source"]) == (
+        "Jane Doe", "https://www.linkedin.com/in/jane-doe-123/", "Acme", "linkedin")
+    assert "email" in jane and jane["email"] is None
+    assert [j["job_id"] for j in jane["linkedin_jobs"]] == ["2000001", "2000002"]
+    # A second run updates instead of duplicating.
+    assert RecruiterStore(db).save(crawler.recruiters) == 0
+    assert db.recruiter_details.count_documents({}) == 1
+    assert not list(tmp_path.iterdir())  # no CSV/JSON files
 
     path = save_jobs(jobs, tmp_path, scores=crawler.scores)
     assert json.loads(path.read_text())[0]["claude_score"]["score"] == 8
