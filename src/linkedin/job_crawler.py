@@ -21,9 +21,10 @@ import re
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional, Sequence
+from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 from src.job import Job
+from src.linkedin.recruiter import HIRING_TEAM_SCRIPT, RecruiterInfo, extract_hiring_team
 from src.linkedin.search_url import (
     JobSearchQuery,
     LINKEDIN_BASE_URL,
@@ -162,16 +163,33 @@ def is_blacklisted(job: Job, preferences: dict) -> Optional[str]:
 # --- crawler ---------------------------------------------------------------
 
 class LinkedInJobCrawler:
-    """Collect jobs for every search in ``work_preferences.yaml``."""
+    """Collect jobs for every search in ``work_preferences.yaml``.
+
+    Optional helpers:
+
+    * ``assistant`` (:class:`~src.linkedin.claude_assistant.ClaudeAssistant`)
+      scores each job against ``resume_text``; jobs below ``min_score`` are
+      skipped.
+    * ``log`` (:class:`~src.linkedin.run_log.CrawlLog`) records every job
+      looked at and every recruiter captured to CSV/JSON.
+    """
 
     def __init__(self, driver, preferences: dict,
                  sleep: Callable[[float], None] = time.sleep,
-                 page_load_delay: Sequence[float] = (2.5, 5.0)):
+                 page_load_delay: Sequence[float] = (2.5, 5.0),
+                 assistant=None, resume_text: str = "", min_score: int = 0,
+                 log=None):
         self.driver = driver
         self.preferences = preferences
         self.settings = search_settings(preferences)
         self._sleep = sleep
         self._delay = page_load_delay
+        self.assistant = assistant
+        self.resume_text = resume_text
+        self.min_score = int(min_score or 0)
+        self.log = log
+        self.recruiters: List[RecruiterInfo] = []
+        self.scores = {}
 
     # -- session ----------------------------------------------------------
     def is_logged_in(self) -> bool:
@@ -224,12 +242,16 @@ class LinkedInJobCrawler:
         return ids[:max_jobs]
 
     def fetch_job(self, job_id: str) -> Job:
+        return self.fetch_job_details(job_id)[0]
+
+    def fetch_job_details(self, job_id: str) -> Tuple[Job, List[RecruiterInfo]]:
+        """Open the job page once and read the job and its hiring team."""
         url = job_view_url(job_id)
         self.driver.get(url)
         self._pause()
         text = self._page_text()
         role, company = parse_document_title(self.driver.title)
-        return Job(
+        job = Job(
             role=role,
             company=company,
             location=extract_location(text),
@@ -238,6 +260,13 @@ class LinkedInJobCrawler:
             description=extract_description(text),
             job_id=job_id,
         )
+        recruiters = extract_hiring_team(text, self._hiring_team_links())
+        for person in recruiters:
+            person.company, person.role = company, role
+            person.job_id, person.job_url = job_id, url
+        if recruiters:
+            job.recruiter_link = next((p.profile_url for p in recruiters if p.profile_url), "")
+        return job, recruiters
 
     def crawl(self) -> List[Job]:
         jobs: List[Job] = []
@@ -249,19 +278,47 @@ class LinkedInJobCrawler:
                     continue
                 seen.add(job_id)
                 try:
-                    job = self.fetch_job(job_id)
+                    job, recruiters = self.fetch_job_details(job_id)
                 except Exception as exc:  # keep crawling on a single bad page
                     logger.warning(f"Could not read job {job_id}: {exc}")
                     continue
+                self._capture_recruiters(recruiters)
                 reason = is_blacklisted(job, self.preferences)
+                if not reason and self.settings["easy_apply_only"] and job.apply_method not in ("Easy Apply", ""):
+                    reason = "not Easy Apply"
+                score = None
+                if not reason and self.assistant is not None:
+                    score = self._score(job)
+                    if score is not None and score.score < self.min_score:
+                        reason = f"Claude score {score.score} < {self.min_score}"
+                if self.log is not None:
+                    self.log.log_job(job, "skipped" if reason else "kept", reason or "", score, recruiters)
                 if reason:
                     logger.info(f"Skipping {job.role} at {job.company} ({reason})")
                     continue
-                if self.settings["easy_apply_only"] and job.apply_method not in ("Easy Apply", ""):
-                    logger.info(f"Skipping {job.role} at {job.company} (not Easy Apply)")
-                    continue
                 jobs.append(job)
         return jobs
+
+    # -- Claude / recruiter helpers ---------------------------------------
+    def _score(self, job: Job):
+        try:
+            score = self.assistant.score_job(job, self.resume_text, self.preferences)
+        except Exception as exc:  # an API error must not stop the crawl
+            logger.warning(f"Claude could not score {job.role} at {job.company}: {exc}")
+            return None
+        if score is not None:
+            self.scores[job.job_id] = score
+            logger.info(f"Claude score {score.score}/10 ({score.decision}) for {job.role} at {job.company}")
+        return score
+
+    def _capture_recruiters(self, recruiters: List[RecruiterInfo]) -> None:
+        if not recruiters:
+            return
+        self.recruiters.extend(recruiters)
+        if self.log is not None:
+            added = self.log.log_recruiters(recruiters)
+            if added:
+                logger.info(f"Captured {added} new recruiter(s): {', '.join(r.name for r in recruiters)}")
 
     # -- browser helpers --------------------------------------------------
     def _pause(self):
@@ -282,6 +339,13 @@ class LinkedInJobCrawler:
                 break
             self._sleep(0.8)
 
+    def _hiring_team_links(self) -> List[dict]:
+        try:
+            links = self.driver.execute_script(HIRING_TEAM_SCRIPT) or []
+        except Exception:
+            return []
+        return [link for link in links if isinstance(link, dict)] if isinstance(links, list) else []
+
     def _page_text(self) -> str:
         try:
             return self.driver.execute_script("return document.body ? document.body.innerText : ''") or ""
@@ -289,9 +353,17 @@ class LinkedInJobCrawler:
             return ""
 
 
-def save_jobs(jobs: List[Job], output_dir: Path) -> Path:
+def save_jobs(jobs: List[Job], output_dir: Path, scores: Optional[dict] = None) -> Path:
+    """Write the kept jobs, with Claude's score when there is one."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / "crawled_jobs.json"
-    path.write_text(json.dumps([asdict(j) for j in jobs], indent=2, ensure_ascii=False), encoding="utf-8")
+    rows = []
+    for job in jobs:
+        row = asdict(job)
+        score = (scores or {}).get(job.job_id)
+        if score is not None:
+            row["claude_score"] = asdict(score)
+        rows.append(row)
+    path.write_text(json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")
     return path

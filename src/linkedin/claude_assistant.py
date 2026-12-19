@@ -1,0 +1,193 @@
+"""
+Claude helper for the LinkedIn crawler.
+
+Step 1 of the Claude integration (see ``docs/claude_crawler_plan.md``): score
+each crawled job against the candidate's resume so the crawler can skip jobs
+that are a poor fit. Later steps (answering unknown Easy Apply questions) reuse
+:class:`ClaudeAssistant` and its structured-output helper.
+
+Credentials are never stored in the repository. The client resolves them in
+this order: the ``ANTHROPIC_API_KEY`` environment variable, an optional
+``anthropic_api_key`` entry in ``data_folder/secrets.yaml`` (git-ignored
+copies only), or an ``ant auth login`` profile on the machine.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+try:
+    from src.logging import logger
+except Exception:  # pragma: no cover
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+DEFAULT_MODEL = "claude-opus-5-5"
+DEFAULT_EFFORT = "low"
+DEFAULT_MIN_SCORE = 6
+_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+SCORE_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "score": {"type": "integer", "description": "0-10 fit of the candidate for this job"},
+        "decision": {"type": "string", "enum": ["apply", "maybe", "skip"]},
+        "reasons": {"type": "array", "items": {"type": "string"}},
+        "matched_skills": {"type": "array", "items": {"type": "string"}},
+        "missing_requirements": {"type": "array", "items": {"type": "string"}},
+        "dealbreakers": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["score", "decision", "reasons", "matched_skills",
+                 "missing_requirements", "dealbreakers"],
+    "additionalProperties": False,
+}
+
+SCORING_SYSTEM_PROMPT = """You screen LinkedIn job postings for one candidate.
+Compare the posting with the candidate's resume and preferences below and rate
+how well the candidate fits, from 0 (no fit) to 10 (excellent fit).
+
+Guidance:
+- Weigh must-have requirements (years of experience, core stack, language,
+  location / work authorization, seniority) more than nice-to-haves.
+- A dealbreaker is a hard requirement the candidate clearly cannot meet, such
+  as a required language, clearance, citizenship or on-site location they
+  excluded. List each one; a job with a dealbreaker scores 3 or lower.
+- decision is "apply" for 7 or more, "maybe" for 5-6, "skip" below 5.
+- Keep each reason short and concrete. Base everything on the texts given;
+  do not invent facts about the candidate.
+
+<candidate_resume>
+{resume}
+</candidate_resume>
+
+<candidate_preferences>
+{preferences}
+</candidate_preferences>"""
+
+
+class ClaudeUnavailable(RuntimeError):
+    """Raised when the Anthropic SDK or credentials are missing."""
+
+
+@dataclass
+class JobScore:
+    score: int
+    decision: str
+    reasons: List[str] = field(default_factory=list)
+    matched_skills: List[str] = field(default_factory=list)
+    missing_requirements: List[str] = field(default_factory=list)
+    dealbreakers: List[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "JobScore":
+        score = max(0, min(10, int(data.get("score", 0))))
+        return cls(
+            score=score,
+            decision=str(data.get("decision") or ""),
+            reasons=list(data.get("reasons") or []),
+            matched_skills=list(data.get("matched_skills") or []),
+            missing_requirements=list(data.get("missing_requirements") or []),
+            dealbreakers=list(data.get("dealbreakers") or []),
+        )
+
+
+def claude_settings(preferences: dict) -> dict:
+    """The ``linkedin_search.claude`` block with defaults applied."""
+    block = dict(((preferences or {}).get("linkedin_search") or {}).get("claude") or {})
+    block.setdefault("enabled", False)
+    block.setdefault("model", DEFAULT_MODEL)
+    block.setdefault("effort", DEFAULT_EFFORT)
+    block.setdefault("min_score", DEFAULT_MIN_SCORE)
+    return block
+
+
+def api_key_from_secrets(secrets_path: Optional[Path]) -> Optional[str]:
+    """Return ``anthropic_api_key`` from secrets.yaml if present (env var wins)."""
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return None  # let the SDK read the environment
+    if not secrets_path or not Path(secrets_path).exists():
+        return None
+    try:
+        import yaml
+
+        data = yaml.safe_load(Path(secrets_path).read_text(encoding="utf-8")) or {}
+    except Exception:
+        return None
+    key = data.get("anthropic_api_key")
+    return str(key).strip() if key else None
+
+
+def summarize_preferences(preferences: dict) -> str:
+    """The parts of work_preferences.yaml that matter for fit, as YAML-ish text."""
+    keys = ("positions", "locations", "remote", "hybrid", "onsite",
+            "experience_level", "job_types", "distance")
+    lines = []
+    for key in keys:
+        if key in (preferences or {}):
+            lines.append(f"{key}: {json.dumps(preferences[key], ensure_ascii=False)}")
+    return "\n".join(lines)
+
+
+class ClaudeAssistant:
+    """Thin wrapper around the Anthropic Messages API for crawler decisions."""
+
+    def __init__(self, client=None, model: str = DEFAULT_MODEL, effort: str = DEFAULT_EFFORT,
+                 api_key: Optional[str] = None):
+        if client is None:
+            try:
+                import anthropic
+            except ImportError as exc:  # pragma: no cover - depends on env
+                raise ClaudeUnavailable("Install the Anthropic SDK: pip install anthropic") from exc
+            client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
+        self.client = client
+        self.model = model
+        self.effort = effort
+
+    def structured(self, system: str, user: str, schema: dict, max_tokens: int = 4096) -> Optional[dict]:
+        """Ask Claude for JSON matching ``schema``. Returns None on a refusal.
+
+        The system prompt is marked for prompt caching, so the resume sent with
+        every job is only billed in full once per few minutes.
+        """
+        response = self.client.beta.messages.create(
+            model=self.model,
+            max_tokens=max_tokens,
+            betas=[_FALLBACK_BETA],
+            fallbacks="default",
+            system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            messages=[{"role": "user", "content": user}],
+            output_config={
+                "effort": self.effort,
+                "format": {"type": "json_schema", "schema": schema},
+            },
+        )
+        if response.stop_reason == "refusal":
+            logger.warning("Claude declined the request; leaving this item unscored.")
+            return None
+        if response.stop_reason == "max_tokens":
+            logger.warning("Claude's answer was cut off (max_tokens); leaving this item unscored.")
+            return None
+        text = next((b.text for b in response.content if getattr(b, "type", "") == "text"), "")
+        try:
+            return json.loads(text)
+        except (TypeError, ValueError):
+            logger.warning("Claude returned text that is not valid JSON; leaving this item unscored.")
+            return None
+
+    def score_job(self, job, resume_text: str, preferences: Optional[dict] = None) -> Optional[JobScore]:
+        system = SCORING_SYSTEM_PROMPT.format(
+            resume=resume_text.strip() or "(no resume provided)",
+            preferences=summarize_preferences(preferences or {}) or "(none)",
+        )
+        description = job.description or ""
+        user = (
+            f"<job>\nTitle: {job.role}\nCompany: {job.company}\nLocation: {job.location}\n"
+            f"Apply method: {job.apply_method}\n\n{description or '(no description found)'}\n</job>"
+        )
+        data = self.structured(system, user, SCORE_SCHEMA)
+        return JobScore.from_dict(data) if data else None
