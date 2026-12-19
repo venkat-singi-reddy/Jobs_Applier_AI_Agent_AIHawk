@@ -168,3 +168,17 @@ def test_ask_direction_validates_choice():
     ok = ClaudeAssistant(client=client_for("Continue")).ask_direction("Which?", ["Continue", "Give up"])
     assert ok["choice"] == "Continue"
     assert ClaudeAssistant(client=client_for("Share profile")).ask_direction("Which?", ["Continue"]) is None
+
+
+def test_external_apply_xpath_matches_detection_labels():
+    import pytest
+    etree = pytest.importorskip("lxml.etree")
+    from src.linkedin.apply_link import EXTERNAL_APPLY_BUTTON_XPATH
+
+    doc = etree.HTML(
+        "<div><button>Apply</button><button> Apply now </button><button>Apply on company website</button>"
+        "<button aria-label='Apply to Data Engineer on company website'><span>Go</span></button>"
+        "<button>Easy Apply</button><button aria-label='Easy Apply to job'>Apply</button>"
+        "<button>Save</button></div>")
+    texts = [" ".join(b.itertext()).strip() for b in doc.xpath(EXTERNAL_APPLY_BUTTON_XPATH)]
+    assert texts == ["Apply", "Apply now", "Apply on company website", "Go"]

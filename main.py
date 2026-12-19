@@ -582,7 +582,7 @@ def crawl_linkedin_jobs(parameters: dict):
     from config import JOB_APPLICATIONS_DIR
     from src.linkedin.claude_assistant import ClaudeAssistant, api_key_from_secrets, claude_settings
     from src.linkedin.job_crawler import LinkedInJobCrawler, save_jobs
-    from src.storage.mongo import MongoUnavailable, RecruiterStore, get_database, mongo_settings
+    from src.storage.mongo import RecruiterStore, get_database, mongo_settings
 
     settings = parameters.get("linkedin_search") or {}
     output_dir = Path(parameters.get("outputFileDirectory") or "data_folder/output") / JOB_APPLICATIONS_DIR
@@ -605,7 +605,7 @@ def crawl_linkedin_jobs(parameters: dict):
         db = get_database(mongo["uri"], mongo["database"])
         recruiter_store = RecruiterStore(db, mongo["recruiters_collection"])
         logger.info(f"Saving recruiters to MongoDB {db.name}.{mongo['recruiters_collection']}")
-    except MongoUnavailable as exc:
+    except Exception as exc:  # MongoUnavailable, or the server is unreachable / rejects us
         logger.warning(f"Recruiters will not be saved: {exc}")
         print(f"Warning: recruiters will not be saved: {exc}")
 

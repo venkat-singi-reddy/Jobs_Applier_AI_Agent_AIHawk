@@ -38,6 +38,17 @@ return Array.from(document.querySelectorAll('a, button'))
                aria: el.getAttribute('aria-label') || ''}));
 """
 
+# Same labels as APPLY_BUTTON_SCRIPT, for clicking: "Apply", "Apply now",
+# "Apply on company website" or an aria-label naming the company website,
+# never "Easy Apply".
+_LOWER = "translate(%s, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
+EXTERNAL_APPLY_BUTTON_XPATH = (
+    "//button[(" + " or ".join(f"{_LOWER % 'normalize-space(.)'}='{label}'"
+                               for label in ("apply", "apply now", "apply on company website"))
+    + " or contains(" + _LOWER % "@aria-label" + ", 'company website'))"
+    + " and not(contains(" + _LOWER % "concat(normalize-space(.), ' ', @aria-label)" + ", 'easy apply'))]"
+)
+
 
 def unwrap_redirect(url: str) -> str:
     """``https://www.linkedin.com/redir/redirect?url=https%3A%2F%2Fjobs.acme.com`` -> employer URL."""

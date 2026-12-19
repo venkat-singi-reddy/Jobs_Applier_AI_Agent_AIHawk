@@ -26,6 +26,7 @@ from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 from src.job import Job
 from src.linkedin.apply_link import (
     APPLY_BUTTON_SCRIPT,
+    EXTERNAL_APPLY_BUTTON_XPATH,
     extract_company_apply_url,
     has_apply_button,
     is_external,
@@ -405,8 +406,7 @@ class LinkedInJobCrawler:
 
             original = driver.current_window_handle
             before = set(driver.window_handles)
-            buttons = [b for b in driver.find_elements(By.XPATH, "//button[normalize-space(.)='Apply' or "
-                       "contains(@aria-label, 'company website')]") if b.is_displayed()]
+            buttons = [b for b in driver.find_elements(By.XPATH, EXTERNAL_APPLY_BUTTON_XPATH) if b.is_displayed()]
             if not buttons:
                 return ""
             buttons[0].click()
