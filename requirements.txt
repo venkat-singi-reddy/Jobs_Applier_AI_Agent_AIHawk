@@ -30,3 +30,6 @@ pytest
 pytest-mock
 pytest-cov
 undetected-chromedriver==3.5.5
+pymongo>=4.6
+mcp
+mongomock

@@ -76,6 +76,7 @@ class ConfigValidator:
     LINKEDIN_SEARCH_BOOL_KEYS = [
         "natural_language_keywords",
         "easy_apply_only",
+        "open_external_apply",
         "under_10_applicants",
         "in_your_network",
     ]
@@ -574,13 +575,14 @@ def crawl_linkedin_jobs(parameters: dict):
     """Open LinkedIn, run every configured search and save the jobs found.
 
     With ``linkedin_search.claude.enabled`` Claude scores each job against the
-    resume and jobs below ``min_score`` are skipped. Every job looked at and
-    every recruiter captured are logged to CSV/JSON next to crawled_jobs.json.
+    resume and jobs below ``min_score`` are skipped, and Claude is asked when a
+    page is ambiguous. Recruiters go to the MongoDB ``recruiter_details``
+    collection (``source: linkedin``) when MONGODB_URI is set.
     """
     from config import JOB_APPLICATIONS_DIR
     from src.linkedin.claude_assistant import ClaudeAssistant, api_key_from_secrets, claude_settings
     from src.linkedin.job_crawler import LinkedInJobCrawler, save_jobs
-    from src.linkedin.run_log import CrawlLog
+    from src.storage.mongo import MongoUnavailable, RecruiterStore, get_database, mongo_settings
 
     settings = parameters.get("linkedin_search") or {}
     output_dir = Path(parameters.get("outputFileDirectory") or "data_folder/output") / JOB_APPLICATIONS_DIR
@@ -597,21 +599,33 @@ def crawl_linkedin_jobs(parameters: dict):
             resume_text = Path(resume_file).read_text(encoding="utf-8")
         logger.info(f"Claude job scoring on ({claude['model']}, min score {claude['min_score']}).")
 
+    recruiter_store = None
+    mongo = mongo_settings(parameters)
+    try:
+        db = get_database(mongo["uri"], mongo["database"])
+        recruiter_store = RecruiterStore(db, mongo["recruiters_collection"])
+        logger.info(f"Saving recruiters to MongoDB {db.name}.{mongo['recruiters_collection']}")
+    except MongoUnavailable as exc:
+        logger.warning(f"Recruiters will not be saved: {exc}")
+        print(f"Warning: recruiters will not be saved: {exc}")
+
     driver = init_browser(profile_dir=settings.get("chrome_profile_dir") or None)
     try:
         crawler = LinkedInJobCrawler(
             driver, parameters,
             assistant=assistant, resume_text=resume_text,
             min_score=claude["min_score"] if assistant else 0,
-            log=CrawlLog(output_dir),
+            recruiter_store=recruiter_store,
         )
         crawler.ensure_logged_in()
         jobs = crawler.crawl()
         path = save_jobs(jobs, output_dir, scores=crawler.scores)
         logger.info(f"Saved {len(jobs)} jobs to {path}")
         print(f"Saved {len(jobs)} jobs to {path}")
-        print(f"Job log: {output_dir / 'jobs_log.csv'}")
-        print(f"Recruiters captured this run: {len(crawler.recruiters)} ({output_dir / 'recruiters.csv'})")
+        external = sum(1 for j in jobs if j.external_apply_url)
+        print(f"Jobs with an external apply link: {external}")
+        print(f"Recruiters captured this run: {len(crawler.recruiters)}"
+              + (f" (saved to {mongo['recruiters_collection']})" if recruiter_store else " (not saved)"))
         return jobs
     finally:
         driver.quit()

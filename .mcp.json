@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "jobs-mongo": {
+      "command": "python",
+      "args": ["-m", "src.mcp_server.mongo_metadata"],
+      "env": {
+        "MONGODB_URI": "${MONGODB_URI}",
+        "MONGODB_DB": "${MONGODB_DB:-}"
+      }
+    }
+  }
+}

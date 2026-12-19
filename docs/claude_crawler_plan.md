@@ -11,8 +11,10 @@ unattended.
 | Step | What Claude does | Status |
 |---|---|---|
 | 1. Score & filter | Reads each job description next to `plain_text_resume.yaml` and your preferences, returns a 0-10 score, apply/maybe/skip, reasons, missing must-haves and dealbreakers (structured JSON). Jobs under `min_score` are skipped. | **This PR** |
-| 1. Recruiter capture | Reads the "Meet the hiring team" card on every job page (name, headline, profile URL, company, job) into `recruiters.csv` / `recruiters.json`, de-duplicated across runs. No extra page loads. | **This PR** |
-| 1. Run log | `jobs_log.csv`: every job looked at, kept or skipped, why, Claude's score, recruiter names. | **This PR** |
+| 1. Recruiter capture | Reads the "Meet the hiring team" card on every job page (name, headline, profile URL, company, job, apply link) and upserts it into the MongoDB `recruiter_details` collection with `source: "linkedin"`. The collection's metadata is read once at start so existing field names (e.g. `profileUrl`) are reused. No CSV/JSON files. | **This PR** |
+| 1. External apply links | Reads the employer URL from the job's page data, else the Apply link, else clicks Apply and reads the tab it opens (closing it again). Stored on the job and the recruiter document. | **This PR** |
+| 1. Directions on ambiguity | When a job page can't be parsed (no title/company/apply method) Claude reads it; when LinkedIn shows an unexpected dialog on the way to an external apply page, Claude picks the button (or gives up). `ask_direction()` is reused by Easy Apply. | **This PR** |
+| MCP metadata server | `python -m src.mcp_server.mongo_metadata` (registered in `.mcp.json`): read-only tools `list_collections`, `collection_metadata` (cached after first read), `recent_recruiters`, so Claude Code can see the database. | **This PR** |
 | 2. Easy Apply + unknown questions | Fill the Easy Apply modal. Known fields come from the resume; for unknown questions Claude gets the question, its type (text / number / select / radio / checkbox) and the allowed options, and must answer from the resume only. Answers are cached in `answers.json` so the same question is never asked twice; low-confidence answers (salary, legal/visa, "years of X" not in the resume) pause for you or skip the job. | Next |
 | 3. Tailored documents | For jobs scored 8+, generate a tailored resume / cover letter with the existing builder before applying. | Later |
 | 4. Recruiter follow-up | Draft (not send) a short note to the captured recruiter for each application, for you to review. | Later |
@@ -23,8 +25,12 @@ unattended.
 2. Give the bot a key, never in git: `export ANTHROPIC_API_KEY=...` (or `ant auth login`,
    or an `anthropic_api_key:` line in your local, uncommitted `data_folder/secrets.yaml`).
 3. In `work_preferences.yaml` set `linkedin_search.claude.enabled: true` and pick `min_score`.
-4. Run `python main.py` → "Crawl LinkedIn Jobs". Outputs land in
-   `data_folder/output/job_applications/`: `crawled_jobs.json`, `jobs_log.csv`, `recruiters.csv`, `recruiters.json`.
+4. `export MONGODB_URI=...` and `export MONGODB_DB=...` (collection defaults to
+   `recruiter_details`, override with `MONGODB_RECRUITERS_COLLECTION`).
+5. Run `python main.py` → "Crawl LinkedIn Jobs". Recruiters go to MongoDB; kept jobs
+   are still written to `data_folder/output/job_applications/crawled_jobs.json`.
+6. External-apply jobs only show up with `easy_apply_only: false` (that flag adds
+   LinkedIn's Easy Apply filter to the search itself).
 
 Cost: the resume sits in a cached system prompt, so each job costs roughly the
 job description plus a short JSON answer. Set `model: claude-haiku-5-5` for a

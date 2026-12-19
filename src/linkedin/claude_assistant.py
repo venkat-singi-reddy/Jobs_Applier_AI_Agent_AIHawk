@@ -70,6 +70,45 @@ Guidance:
 </candidate_preferences>"""
 
 
+JOB_PAGE_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "role": {"type": "string"},
+        "company": {"type": "string"},
+        "location": {"type": "string"},
+        "apply_method": {"type": "string", "enum": ["Easy Apply", "External", "Closed", "Unknown"]},
+        "notes": {"type": "string"},
+    },
+    "required": ["role", "company", "location", "apply_method", "notes"],
+    "additionalProperties": False,
+}
+
+DIRECTION_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "choice": {"type": "string", "description": "One of the options given, verbatim"},
+        "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+        "reason": {"type": "string"},
+    },
+    "required": ["choice", "confidence", "reason"],
+    "additionalProperties": False,
+}
+
+JOB_PAGE_SYSTEM_PROMPT = """You read the visible text of a LinkedIn job page that a
+crawler could not parse. Extract the job title (role), hiring company, location
+and how to apply: "Easy Apply" if an Easy Apply button is shown, "External" if
+the Apply button goes to the company site, "Closed" if the page says the job no
+longer accepts applications, otherwise "Unknown". Ignore similar-job
+suggestions and ads. Use an empty string for anything the text doesn't show,
+and put anything surprising in notes."""
+
+DIRECTION_SYSTEM_PROMPT = """You guide a LinkedIn job-search crawler that hit a
+situation its rules don't cover. Pick the single best option for the
+candidate's goal: applying to relevant jobs while acting like a careful human
+user (never rush, never spam, stop on anything that looks like a security
+check). Answer with one of the options given, verbatim."""
+
+
 class ClaudeUnavailable(RuntimeError):
     """Raised when the Anthropic SDK or credentials are missing."""
 
@@ -191,3 +230,22 @@ class ClaudeAssistant:
         )
         data = self.structured(system, user, SCORE_SCHEMA)
         return JobScore.from_dict(data) if data else None
+
+    def resolve_job_page(self, page_text: str, known: Optional[dict] = None) -> Optional[dict]:
+        """Ask Claude to read a job page the parsers couldn't (missing title,
+        company or apply method). Returns the fields Claude found, or None."""
+        known_lines = "\n".join(f"{k}: {v}" for k, v in (known or {}).items() if v)
+        user = (f"<already_parsed>\n{known_lines or '(nothing)'}\n</already_parsed>\n"
+                f"<page_text>\n{page_text}\n</page_text>")
+        return self.structured(JOB_PAGE_SYSTEM_PROMPT, user, JOB_PAGE_SCHEMA, max_tokens=2048)
+
+    def ask_direction(self, question: str, options: List[str], context: str = "") -> Optional[dict]:
+        """Ask Claude what the crawler should do next. Returns
+        ``{"choice", "confidence", "reason"}`` with ``choice`` one of ``options``,
+        or None if Claude declined or answered outside the options."""
+        user = (f"<situation>\n{context}\n</situation>\n<question>{question}</question>\n"
+                "<options>\n" + "\n".join(f"- {o}" for o in options) + "\n</options>")
+        data = self.structured(DIRECTION_SYSTEM_PROMPT, user, DIRECTION_SCHEMA, max_tokens=2048)
+        if not data or data.get("choice") not in options:
+            return None
+        return data

@@ -51,7 +51,8 @@ location_blacklist:
 linkedin_search:
   url_format: search_results     # search_results (current AI search) | classic (retired /jobs/search/)
   natural_language_keywords: true  # also write location, remote/hybrid and date into the keywords for AI search
-  easy_apply_only: true          # f_AL
+  easy_apply_only: true          # f_AL. Set false to also find (and capture links of) external-apply jobs
+  open_external_apply: true      # click Apply to read the employer URL when the page doesn't include it
   under_10_applicants: false     # f_EA
   in_your_network: false         # f_JIYN
   sort_by: recent                # recent | relevant (classic page only for now)
